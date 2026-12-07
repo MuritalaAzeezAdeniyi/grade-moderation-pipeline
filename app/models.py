@@ -91,6 +91,24 @@ class Adjustment(Base):
     status: Mapped[str] = mapped_column(String, nullable=False, default="PROPOSED")
 
 
+class Explanation(Base):
+    __tablename__ = "explanations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False)
+    marker_id: Mapped[str] = mapped_column(String, nullable=False)
+    subject: Mapped[str] = mapped_column(String, nullable=False)
+    facts_json: Mapped[str] = mapped_column(Text, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    provider: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="PROPOSED")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("batch_id", "marker_id", "subject", name="uq_explanations_batch_marker_subject"),
+    )
+
+
 class Alert(Base):
     __tablename__ = "alerts"
 

@@ -1,9 +1,10 @@
 import json
-import time
+import os
+from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
 
-from sqlalchemy import and_, update
+from sqlalchemy import and_, IntegrityError, update
 from sqlalchemy.orm import Session
 
 from app.alerts import build_alerts
@@ -14,6 +15,7 @@ from app.rules import Rules, load_rules
 
 
 STAGES = ("MODERATE", "ALERTS")
+_moderate_before_run = None
 
 
 def _canonical_adjustments(adjustments: list[dict[str, Any]]) -> str:
@@ -47,7 +49,10 @@ def ensure_stages(session: Session, batch_id: int) -> None:
     for stage in STAGES:
         if session.query(StageRun).filter_by(batch_id=batch_id, stage=stage).one_or_none() is None:
             session.add(StageRun(batch_id=batch_id, stage=stage, status="pending"))
-    session.commit()
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
 
 
 def _claim_stage(session: Session, batch_id: int, stage: str) -> bool:
@@ -60,7 +65,7 @@ def _claim_stage(session: Session, batch_id: int, stage: str) -> bool:
             StageRun.stage == stage,
             StageRun.status == "pending",
         ))
-        .values(status="in_progress", error=None)
+        .values(status="in_progress", error=None, started_at=datetime.now(timezone.utc))
     )
     if result.rowcount != 1:
         session.rollback()
@@ -192,15 +197,41 @@ def _run_alerts(session: Session, batch_id: int) -> None:
         ))
 
 
-def resume(session: Session, batch_id: int) -> dict[str, str]:
-    session.query(StageRun).filter(
-        and_(StageRun.batch_id == batch_id, StageRun.status.in_(["in_progress", "failed"]))
-    ).update({"status": "pending", "error": None}, synchronize_session=False)
+def resume(session: Session, batch_id: int) -> dict[str, Any]:
+    runs = session.query(StageRun).filter_by(batch_id=batch_id).all()
+    for run in runs:
+        if run.status == "in_progress" and not _is_stale_in_progress(run):
+            raise RuntimeError("a stage is already running for this batch")
+
+    for run in runs:
+        if run.status == "failed" or _is_stale_in_progress(run):
+            run.status = "pending"
+            run.error = None
+            run.started_at = None
+            run.finished_at = None
     session.commit()
     return run_pipeline(batch_id, session)
 
 
-def run_pipeline(batch_or_session: Any, session_or_batch: Any = None) -> dict[str, str]:
+def get_stale_seconds() -> int:
+    try:
+        return max(0, int(os.getenv("STAGE_STALE_SECONDS", "300")))
+    except ValueError:
+        return 300
+
+
+def _is_stale_in_progress(run: StageRun) -> bool:
+    if run.status != "in_progress":
+        return False
+    if run.started_at is None:
+        return True
+    started = run.started_at
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - started).total_seconds() >= get_stale_seconds()
+
+
+def run_pipeline(batch_or_session: Any, session_or_batch: Any = None) -> dict[str, Any]:
     if isinstance(batch_or_session, Session):
         session, batch_id = _resolve_session_and_batch(batch_or_session, session_or_batch)
     else:
@@ -209,25 +240,46 @@ def run_pipeline(batch_or_session: Any, session_or_batch: Any = None) -> dict[st
             raise TypeError("A SQLAlchemy Session is required")
         session = session_or_batch
 
-    if session.query(Batch).filter_by(id=batch_id).one_or_none() is None:
+    batch = session.query(Batch).filter_by(id=batch_id).one_or_none()
+    if batch is None:
         raise LookupError(f"Batch {batch_id} not found")
 
     ensure_stages(session, batch_id)
 
-    results: dict[str, str] = {}
+    stages_run: list[str] = []
+    stages_skipped: list[str] = []
+    stages_in_progress_elsewhere: list[str] = []
+
     for stage in STAGES:
         run = session.query(StageRun).filter_by(batch_id=batch_id, stage=stage).one()
+        if stage == "ALERTS":
+            moderate = session.query(StageRun).filter_by(
+                batch_id=batch_id, stage="MODERATE"
+            ).one()
+            if moderate.status != "completed":
+                break
         if run.status == "completed":
-            results[stage] = "skipped"
+            stages_skipped.append(stage)
+            continue
+        if run.status == "failed":
+            continue
+        if run.status == "in_progress":
+            stages_in_progress_elsewhere.append(stage)
             continue
 
         claimed = _claim_stage(session, batch_id, stage)
         if not claimed:
-            results[stage] = "skipped_claimed_by_other_run"
+            current = session.query(StageRun).filter_by(batch_id=batch_id, stage=stage).one()
+            if current.status == "in_progress":
+                stages_in_progress_elsewhere.append(stage)
+            else:
+                stages_skipped.append(stage)
             continue
 
         try:
             if stage == "MODERATE":
+                if _moderate_before_run is not None:
+                    _moderate_before_run()
                 _run_moderate(session, batch_id)
             else:
                 _run_alerts(session, batch_id)
@@ -244,21 +296,20 @@ def run_pipeline(batch_or_session: Any, session_or_batch: Any = None) -> dict[st
                 details={"stage": stage},
             )
             session.commit()
-            results[stage] = "completed"
+            stages_run.append(stage)
         except BaseException as exc:
             _fail_stage(session, batch_id, stage, exc)
-            results[stage] = "failed"
 
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        batch = session.query(Batch).filter_by(id=batch_id).one()
-        if batch.output_hash:
-            break
-        moderate = session.query(StageRun).filter_by(batch_id=batch_id, stage="MODERATE").one_or_none()
-        if moderate is None or moderate.status != "in_progress":
-            break
-        time.sleep(0.01)
-
+    session.expire_all()
     batch = session.query(Batch).filter_by(id=batch_id).one()
-    results["output_hash"] = batch.output_hash or ""
-    return results
+    output_hash = batch.output_hash if batch.output_hash else None
+
+    if "MODERATE" not in stages_run and "MODERATE" not in stages_skipped:
+        output_hash = None
+
+    return {
+        "stages_run": stages_run,
+        "stages_skipped": stages_skipped,
+        "stages_in_progress_elsewhere": stages_in_progress_elsewhere,
+        "output_hash": output_hash,
+    }

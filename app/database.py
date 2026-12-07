@@ -64,6 +64,7 @@ def init_db(database_url: str | None = None) -> tuple[Engine, sessionmaker]:
                     SELECT RAISE(ABORT, 'audit_events is append-only');
                 END;
             """)
+            connection.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS uq_stage_runs_batch_stage ON stage_runs (batch_id, stage)")
 
     local_session = sessionmaker(bind=local_engine, expire_on_commit=False, class_=Session)
     return local_engine, local_session

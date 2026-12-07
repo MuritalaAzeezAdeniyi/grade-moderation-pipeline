@@ -2,17 +2,21 @@ import csv
 import hashlib
 import io
 import json
+from datetime import datetime, timezone
 from decimal import Decimal
 
+import httpx
 from fastapi import FastAPI, File, HTTPException, UploadFile, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app.database import init_db
+from app.explanations import ExplanationApiError, build_facts, generate_explanation, passes_number_check
 from app.ingestion import validate_ingest_file
-from app.models import Adjustment, Alert, AuditEvent, Batch, Export, RejectedRow, Review, Score, StageRun
+from app.models import Adjustment, Alert, AuditEvent, Batch, Explanation, Export, MarkerStat, RejectedRow, Review, Score, StageRun
 from app.pipeline import resume, run_pipeline
+from app.audit import record_event
 
 
 app = FastAPI(title="Grade Moderation Pipeline")
@@ -97,7 +101,6 @@ async def review_batch(batch_id: int, request: ReviewRequest):
         for adjustment in proposed:
             adjustment.status = decision
 
-        from app.audit import record_event
         record_event(session, batch_id=batch_id, actor=reviewer, event_type="REVIEW_DECISION", details={
             "marker_id": request.marker_id, "subject": request.subject,
             "decision": decision, "note": request.note,
@@ -154,7 +157,6 @@ async def export_batch(batch_id: int):
         export = Export(batch_id=batch_id, sha256=csv_hash, row_count=len(scores), csv_text=csv_text)
         session.add(export)
 
-        from app.audit import record_event
         record_event(session, batch_id=batch_id, actor="system", event_type="EXPORT_CREATED", details={"sha256": csv_hash, "row_count": len(scores)})
         session.commit()
         session.refresh(export)
@@ -223,13 +225,22 @@ async def run_batch(batch_id: int):
     session = session_factory()
     try:
         _get_batch(session, batch_id)
-        blocked = session.query(StageRun).filter(
+        running = session.query(StageRun).filter(
             StageRun.batch_id == batch_id,
-            StageRun.status.in_(["in_progress", "failed"]),
+            StageRun.status == "in_progress",
         ).count()
-        if blocked:
-            raise HTTPException(status_code=409, detail="Batch is in a wrong state; use resume")
-        return run_pipeline(batch_id, session)
+        if running:
+            raise HTTPException(status_code=409, detail="a stage is already running for this batch")
+        failed = session.query(StageRun).filter(
+            StageRun.batch_id == batch_id,
+            StageRun.status == "failed",
+        ).count()
+        if failed:
+            raise HTTPException(status_code=409, detail="a stage failed; use resume")
+        result = run_pipeline(batch_id, session)
+        if result["stages_in_progress_elsewhere"]:
+            raise HTTPException(status_code=409, detail="a stage is already running for this batch")
+        return result
     finally:
         session.close()
 
@@ -240,7 +251,15 @@ async def resume_batch(batch_id: int):
     session = session_factory()
     try:
         _get_batch(session, batch_id)
+        running = session.query(StageRun).filter(
+            StageRun.batch_id == batch_id,
+            StageRun.status == "in_progress",
+        ).count()
+        if running:
+            raise HTTPException(status_code=409, detail="a stage is already running for this batch")
         return resume(session, batch_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     finally:
         session.close()
 
@@ -320,6 +339,106 @@ async def get_audit(batch_id: int):
             "actor": row.actor,
             "event_type": row.event_type,
             "details": json.loads(row.details_json),
+        } for row in rows]
+    finally:
+        session.close()
+
+
+@app.post("/batches/{batch_id}/explanations")
+async def generate_explanations(batch_id: int):
+    _, session_factory = init_db()
+    session = session_factory()
+    try:
+        _get_batch(session, batch_id)
+
+        pairs = sorted({
+            (row.marker_id, row.subject)
+            for row in session.query(Adjustment).filter_by(batch_id=batch_id, status="PROPOSED").all()
+        })
+        if not pairs:
+            return []
+
+        generated: list[dict] = []
+        try:
+            for marker_id, subject in pairs:
+                adjustments = session.query(Adjustment).filter_by(
+                    batch_id=batch_id, marker_id=marker_id, subject=subject, status="PROPOSED"
+                ).all()
+                stat = session.query(MarkerStat).filter_by(
+                    batch_id=batch_id, marker_id=marker_id, subject=subject
+                ).one_or_none()
+                facts = build_facts(stat, adjustments)
+                text, provider = generate_explanation(facts)
+                status = "PROPOSED" if passes_number_check(text, facts) else "REJECTED_BY_CHECK"
+
+                existing = session.query(Explanation).filter_by(
+                    batch_id=batch_id, marker_id=marker_id, subject=subject
+                ).one_or_none()
+                if existing is None:
+                    existing = Explanation(
+                        batch_id=batch_id,
+                        marker_id=marker_id,
+                        subject=subject,
+                        facts_json="{}",
+                        text=text,
+                        provider=provider,
+                        status=status,
+                    )
+                    session.add(existing)
+                else:
+                    existing.facts_json = json.dumps(facts, sort_keys=True, separators=(",", ":"))
+                    existing.text = text
+                    existing.provider = provider
+                    existing.status = status
+
+                existing.facts_json = json.dumps(facts, sort_keys=True, separators=(",", ":"))
+                session.flush()
+                record_event(session, batch_id=batch_id, actor="system", event_type="EXPLANATION_PROPOSED", details={
+                    "marker_id": marker_id,
+                    "subject": subject,
+                    "provider": provider,
+                    "status": status,
+                })
+                generated.append({
+                    "marker_id": marker_id,
+                    "subject": subject,
+                    "facts": facts,
+                    "text": text,
+                    "provider": provider,
+                    "status": status,
+                })
+            session.commit()
+            return generated
+        except Exception:
+            session.rollback()
+            raise
+    except (httpx.HTTPError, ExplanationApiError, RuntimeError):
+        raise HTTPException(status_code=502, detail="explanation provider unavailable")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="internal error")
+    finally:
+        session.close()
+
+
+@app.get("/batches/{batch_id}/explanations")
+async def get_explanations(batch_id: int):
+    _, session_factory = init_db()
+    session = session_factory()
+    try:
+        _get_batch(session, batch_id)
+        rows = session.query(Explanation).filter_by(batch_id=batch_id).order_by(
+            Explanation.subject, Explanation.marker_id
+        ).all()
+        return [{
+            "marker_id": row.marker_id,
+            "subject": row.subject,
+            "facts": json.loads(row.facts_json),
+            "text": row.text,
+            "provider": row.provider,
+            "status": row.status,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
         } for row in rows]
     finally:
         session.close()

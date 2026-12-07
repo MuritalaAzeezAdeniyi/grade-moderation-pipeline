@@ -122,7 +122,7 @@ def test_run_wrong_state_returns_409(api):
 
     response = client.post(f"/batches/{batch_id}/run")
     assert response.status_code == 409
-    assert response.json()["error"] == "Batch is in a wrong state; use resume"
+    assert response.json()["error"] == "a stage is already running for this batch"
 
 
 def test_resume_after_simulated_failure(api, monkeypatch):

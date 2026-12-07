@@ -83,6 +83,12 @@ stages to pending and reruns them; completed stages are skipped, so a batch
 is never moderated twice (no double adjustments). Local stages are atomic, so
 retrying is safe. Timestamps are metadata only and never used in calculations.
 
+If another caller holds an atomic stage claim, run and resume return 409:
+`{"error":"a stage is already running for this batch"}`. Pipeline calls
+return `stages_run`, `stages_skipped`, `stages_in_progress_elsewhere`, and
+`output_hash`; `output_hash` is null until MODERATE completes and is never an
+empty string.
+
 ## Reproducibility
 output_hash = sha256 of a canonical text form of all adjustments sorted by
 (subject, student_id), stored on the batch after MODERATE. Same file + same

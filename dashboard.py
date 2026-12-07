@@ -178,6 +178,20 @@ if page in {"Batch detail", "Audit log"}:
             else:
                 st.info("No alerts")
 
+            explanations, explanations_error = api("GET", f"/batches/{batch_id}/explanations")
+            show_error(explanations_error)
+            st.subheader("AI-drafted explanations")
+            st.caption("AI-drafted, review before use")
+            if st.button("Generate explanations", key=f"explanations-{batch_id}"):
+                explanations, explanations_error = api("POST", f"/batches/{batch_id}/explanations")
+                show_error(explanations_error)
+                if explanations is not None:
+                    st.success("Explanations generated")
+            if explanations:
+                st.dataframe(explanations, use_container_width=True)
+            else:
+                st.info("No explanations")
+
             adjustments, adjustments_error = api("GET", f"/batches/{batch_id}/adjustments")
             show_error(adjustments_error)
             st.subheader("Adjustments")
